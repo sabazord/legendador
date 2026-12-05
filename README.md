@@ -5,6 +5,8 @@ Programa para Windows que transcreve, traduz e coloca legenda em vídeos. Gratui
 - **Transcrição:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper), roda no próprio PC
 - **Tradução:** Google Tradutor (precisa de internet)
 - **Legenda no vídeo:** FFmpeg (gravada na imagem em .mp4, ou faixa liga/desliga em .mkv)
+- **Editor de legenda:** tabela com tempos, original e tradução; ouvir o trecho, juntar, dividir, apagar, traduzir de novo
+- **Legenda pronta:** grava no vídeo um .srt que você já tem, sem transcrever de novo
 
 ## Como usar
 

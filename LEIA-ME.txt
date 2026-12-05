@@ -22,8 +22,24 @@ COMO USAR
    - Faixa liga/desliga (.mkv): muito rapido, nao recodifica o video;
      o player (VLC etc.) mostra/esconde a legenda.
    - So o .srt: arquivo de legenda para usar em outro lugar (YouTube, editor).
-6. Iniciar. Com a revisao marcada, a legenda abre no Bloco de Notas antes de
-   ir para o video: corrija, salve, feche e clique OK.
+6. Iniciar. Com a revisao marcada, o EDITOR abre antes de salvar e gravar.
+
+EDITOR DE LEGENDA
+- Tabela com inicio, fim, transcricao original e legenda traduzida.
+- Clique numa fala para editar o texto e os tempos (formato 00:01:02,500).
+  Enter na legenda faz uma quebra de linha manual, que e mantida.
+- Duplo clique (ou "Ouvir trecho") toca o audio daquela fala.
+- Juntar com a proxima, Dividir em duas, Nova fala depois desta, Apagar fala.
+- "Traduzir de novo": corrigiu a transcricao? Ele traduz a fala de novo.
+- Concluir aplica tudo. Cancelar para sem gravar o video.
+
+USAR UMA LEGENDA .SRT QUE VOCE JA TEM
+- Escolha o video, clique em "Usar uma legenda .srt que ja tenho..." e
+  escolha o arquivo. Ele pula a transcricao e a traducao: abre o editor
+  (se a revisao estiver marcada) e grava no video conforme o "Resultado".
+- A versao editada e salva como nome_editado.srt; o original nao e alterado.
+- Para so editar um .srt, sem video: deixe o Resultado em "So o arquivo
+  de legenda" e nao escolha video.
 
 ONDE FICAM OS ARQUIVOS
 Na mesma pasta do video:
