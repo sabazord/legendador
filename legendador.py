@@ -368,8 +368,24 @@ def load_model(name, log):
     return WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
 
 
+def load_audio_16k(path):
+    """Extrai o audio (mono, 16 kHz) com o FFmpeg, no formato que o Whisper usa.
+    Evita depender do leitor de audio do faster-whisper, que quebra com versoes novas do PyAV."""
+    import numpy as np
+    p = subprocess.run([get_ffmpeg(), "-nostdin", "-loglevel", "error", "-i", os.path.abspath(path),
+                        "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                       capture_output=True, creationflags=NO_WINDOW)
+    if p.returncode != 0:
+        raise RuntimeError("Não consegui ler o áudio do arquivo:\n" + p.stderr.decode("utf-8", "replace")[-800:])
+    audio = np.frombuffer(p.stdout, dtype=np.float32)
+    if audio.size == 0:
+        raise RuntimeError("O arquivo não tem áudio.")
+    return audio
+
+
 def transcribe(model, path, src_lang, progress, stop, log):
-    segments, info = model.transcribe(path, language=src_lang, vad_filter=True, beam_size=5)
+    audio = load_audio_16k(path)
+    segments, info = model.transcribe(audio, language=src_lang, vad_filter=True, beam_size=5)
     if src_lang is None:
         log(f"  Idioma detectado: {info.language} ({info.language_probability:.0%} de certeza)")
     cues = []
