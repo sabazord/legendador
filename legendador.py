@@ -2,14 +2,15 @@
 """
 Legendador - transcreve, traduz e coloca legenda em videos.
 Gratuito, sem limite e sem marca d'agua. A transcricao roda no seu PC (Whisper);
-a traducao usa o Google Tradutor (precisa de internet).
+a traducao usa o Google Tradutor (precisa de internet; o texto das falas e enviado ao Google).
 """
 import os
 import re
 import sys
 import json
-import time
+import math
 import queue
+import atexit
 import shutil
 import threading
 import tempfile
@@ -73,10 +74,85 @@ VIDEO_TYPES = [("Vídeos e áudios", "*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.wmv
                ("Todos os arquivos", "*.*")]
 SRT_TYPES = [("Legenda SRT", "*.srt"), ("Todos os arquivos", "*.*")]
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+NET_TIMEOUT = 15
 
 
 class Cancelled(Exception):
     pass
+
+
+# ----------------------------------------------------------------- processos e temporarios
+# Tudo que e aberto fica registrado para ser encerrado/apagado ao cancelar ou fechar o programa.
+_ACTIVE_PROCS = set()
+_TEMP_DIRS = set()
+_REG_LOCK = threading.Lock()
+
+
+def _popen(cmd, **kw):
+    p = subprocess.Popen(cmd, creationflags=NO_WINDOW, **kw)
+    with _REG_LOCK:
+        _ACTIVE_PROCS.add(p)
+    return p
+
+
+def _forget(p):
+    with _REG_LOCK:
+        _ACTIVE_PROCS.discard(p)
+
+
+def _kill(p):
+    try:
+        p.kill()
+        p.wait(timeout=10)
+    except Exception:
+        pass
+    _forget(p)
+
+
+def make_temp_dir(prefix):
+    d = tempfile.mkdtemp(prefix=prefix)
+    with _REG_LOCK:
+        _TEMP_DIRS.add(d)
+    return d
+
+
+def remove_temp_dir(d):
+    shutil.rmtree(d, ignore_errors=True)
+    with _REG_LOCK:
+        _TEMP_DIRS.discard(d)
+
+
+def cleanup_all():
+    with _REG_LOCK:
+        procs, dirs = list(_ACTIVE_PROCS), list(_TEMP_DIRS)
+    for p in procs:
+        _kill(p)
+    for d in dirs:
+        remove_temp_dir(d)
+
+
+atexit.register(cleanup_all)
+
+
+# ----------------------------------------------------------------- arquivos
+def unique_path(path, avoid=()):
+    """Nunca sobrescreve: se o nome ja existe (ou e um dos arquivos de entrada), usa 'nome (2).ext'."""
+    avoid_n = {os.path.normcase(os.path.abspath(a)) for a in avoid}
+    base, ext = os.path.splitext(path)
+    cand, n = path, 2
+    while os.path.exists(cand) or os.path.normcase(os.path.abspath(cand)) in avoid_n:
+        cand = f"{base} ({n}){ext}"
+        n += 1
+    return cand
+
+
+def check_writable(folder):
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=".legendador_teste_"):
+            pass
+    except OSError:
+        raise RuntimeError(f"Não consigo salvar arquivos na pasta do vídeo ({folder}). "
+                           "Copie o vídeo para outra pasta (por exemplo, Documentos) e tente de novo.")
 
 
 # ----------------------------------------------------------------- legenda
@@ -91,32 +167,70 @@ def fmt_ts(t):
 
 
 def parse_ts(s):
-    """Aceita 00:01:02,500 / 01:02,5 / 62.5"""
+    """Aceita 00:01:02,500 / 01:02,5 / 62.5 (sem negativos, nan ou infinito)."""
     parts = s.strip().replace(",", ".").split(":")
     if not 1 <= len(parts) <= 3:
         raise ValueError(s)
     v = 0.0
     for p in parts:
-        v = v * 60 + float(p)
-    if v < 0:
+        f = float(p)
+        if not math.isfinite(f) or f < 0:
+            raise ValueError(s)
+        v = v * 60 + f
+    if not math.isfinite(v) or v > 360000:
         raise ValueError(s)
     return v
 
 
+def detect_script(text):
+    """Detecta chines/japones/coreano pelo tipo de caractere (para escolher a fonte)."""
+    kana = sum(1 for c in text if "\u3040" <= c <= "\u30ff")
+    hangul = sum(1 for c in text if "\uac00" <= c <= "\ud7af" or "\u1100" <= c <= "\u11ff")
+    han = sum(1 for c in text if "\u4e00" <= c <= "\u9fff" or "\u3400" <= c <= "\u4dbf")
+    if kana:
+        return "ja"
+    if hangul > han:
+        return "ko"
+    if han:
+        return "zh"
+    return None
+
+
 def is_cjk(text):
-    return sum(1 for c in text if "　" <= c <= "鿿" or "가" <= c <= "힯") > len(text) / 3
+    n = sum(1 for c in text if "\u3000" <= c <= "\u9fff" or "\uac00" <= c <= "\ud7af")
+    return n > len(text) / 3
+
+
+# Marcas que o FFmpeg/libass interpretariam: {\an8}, <font ...>, <i>, <b>, <u>, <s>
+_TAGS = re.compile(r"\{[^{}]*\\[^{}]*\}|</?\s*(?:i|b|u|s|font)\b[^>]*>", re.IGNORECASE)
+
+
+def clean_text(t):
+    """Remove marcas de formatacao (repetindo ate nao sobrar nenhuma), espacos extras e
+    linhas em branco (uma linha em branco dentro da fala quebraria o arquivo .srt)."""
+    t = t or ""
+    while True:
+        n = _TAGS.sub("", t)
+        if n == t:
+            break
+        t = n
+    # "-->" dentro do texto seria lido como linha de tempo de uma fala nova
+    t = t.replace("-->", "->")
+    lines = (" ".join(l.split()) for l in t.replace("\r", "\n").split("\n"))
+    return "\n".join(l for l in lines if l)
 
 
 def wrap_two_lines(text, width=MAX_CHARS_PER_LINE):
     """Quebra em 2 linhas equilibradas quando passa da largura."""
-    cjk = is_cjk(text)
-    if len(text) <= (width // 2 if cjk else width):
+    if is_cjk(text):  # ideogramas sao largos: metade da largura, corte por caractere
+        if len(text) <= width // 2:
+            return text
+        mid = (len(text) + 1) // 2
+        return text[:mid].strip() + "\n" + text[mid:].strip()
+    if len(text) <= width:
         return text
     words = text.split()
     if len(words) < 2:
-        if cjk:  # idiomas sem espaco (ideogramas sao largos): corta no meio
-            mid = (len(text) + 1) // 2
-            return text[:mid] + "\n" + text[mid:]
         return text
     best = None
     for i in range(1, len(words)):
@@ -128,32 +242,40 @@ def wrap_two_lines(text, width=MAX_CHARS_PER_LINE):
 
 
 def split_text_half(text):
-    """Divide um texto em duas partes de tamanho parecido (para o botao Dividir)."""
+    """Divide um texto em duas partes de tamanho parecido (botao Dividir).
+    Uma palavra so (em idiomas com espaco) nao e cortada: devolve (texto, '')."""
     text = " ".join(text.split())
+    if is_cjk(text):
+        if len(text) < 2:
+            return text, ""
+        mid = (len(text) + 1) // 2
+        return text[:mid].strip(), text[mid:].strip()
     words = text.split()
-    if len(words) >= 2:
-        best = None
-        for i in range(1, len(words)):
-            a, b = " ".join(words[:i]), " ".join(words[i:])
-            score = abs(len(a) - len(b))
-            if best is None or score < best[0]:
-                best = (score, a, b)
-        return best[1], best[2]
-    mid = (len(text) + 1) // 2
-    return text[:mid], text[mid:]
+    if len(words) < 2:
+        return text, ""
+    best = None
+    for i in range(1, len(words)):
+        a, b = " ".join(words[:i]), " ".join(words[i:])
+        score = abs(len(a) - len(b))
+        if best is None or score < best[0]:
+            best = (score, a, b)
+    return best[1], best[2]
 
 
 def split_cue(start, end, text, max_chars=MAX_CHARS_PER_CUE):
     """Divide falas longas em varias legendas, repartindo o tempo pelo tamanho do texto."""
     text = " ".join(text.split())
-    limit = max_chars * 3 // 7 if is_cjk(text) else max_chars  # ~36 ideogramas
+    cjk = is_cjk(text)
+    limit = max_chars * 3 // 7 if cjk else max_chars  # ~36 ideogramas
     if len(text) <= limit:
         return [(start, end, text)]
     n_parts = -(-len(text) // limit)
-    target = min(limit, len(text) / n_parts + 10)
-    pieces = []
-    if " " in text:
-        cur = ""
+    target = min(limit, len(text) / n_parts + (2 if cjk else 10))
+    if cjk:
+        step = max(1, int(target))
+        pieces = [p.strip() for p in (text[i:i + step] for i in range(0, len(text), step)) if p.strip()]
+    else:
+        pieces, cur = [], ""
         for w in text.split():
             cand = (cur + " " + w).strip()
             if cur and len(cand) > target:
@@ -163,9 +285,6 @@ def split_cue(start, end, text, max_chars=MAX_CHARS_PER_CUE):
                 cur = cand
         if cur:
             pieces.append(cur)
-    else:
-        step = int(target)
-        pieces = [text[i:i + step] for i in range(0, len(text), step)]
     total = sum(len(p) for p in pieces)
     out, t = [], start
     for i, p in enumerate(pieces):
@@ -176,75 +295,122 @@ def split_cue(start, end, text, max_chars=MAX_CHARS_PER_CUE):
 
 
 def write_srt(cues, path, key="text"):
-    """Grava as falas. Texto com quebra de linha manual e mantido como esta;
-    o resto e quebrado/dividido automaticamente."""
+    """Grava as falas em UTF-8, em ordem de tempo, ja limpas. Texto com quebra de linha
+    manual e mantido; o resto e quebrado/dividido automaticamente."""
+    items = []
+    for c in cues:
+        txt = clean_text(c.get(key))
+        s, e = float(c["start"]), float(c["end"])
+        if not txt or not math.isfinite(s) or not math.isfinite(e):
+            continue
+        s = max(0.0, s)
+        if e <= s:
+            e = s + 1.0
+        items.append((s, e, txt))
+    items.sort(key=lambda x: x[0])
     n = 0
     with open(path, "w", encoding="utf-8") as f:
-        for c in sorted(cues, key=lambda c: c["start"]):
-            txt = (c.get(key) or "").strip()
-            if not txt:
-                continue
-            parts = [(c["start"], c["end"], txt)] if "\n" in txt else split_cue(c["start"], c["end"], txt)
-            for s, e, t in parts:
+        for s, e, txt in items:
+            parts = [(s, e, txt)] if "\n" in txt else split_cue(s, e, txt)
+            for s2, e2, t2 in parts:
                 n += 1
-                body = t if "\n" in t else wrap_two_lines(t)
-                f.write(f"{n}\n{fmt_ts(s)} --> {fmt_ts(e)}\n{body}\n\n")
+                body = t2 if "\n" in t2 else wrap_two_lines(t2)
+                f.write(f"{n}\n{fmt_ts(s2)} --> {fmt_ts(e2)}\n{body}\n\n")
     return n
 
 
-_TS_LINE = re.compile(r"(\d+:\d{1,2}:\d{1,2}[,.]\d{1,3})\s*-->\s*(\d+:\d{1,2}:\d{1,2}[,.]\d{1,3})")
+# Linha de tempo: ancorada e com tamanhos limitados (nao trava com linhas gigantes)
+_TS_LINE = re.compile(r"\s*(\d{1,3}:\d{1,2}:\d{1,2}(?:[,.]\d{1,3})?)\s*-->\s*"
+                      r"(\d{1,3}:\d{1,2}:\d{1,2}(?:[,.]\d{1,3})?)")
+
+
+def _decode_text(raw):
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw[3:].decode("utf-8", "replace")
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", "replace")
+    for enc in ("utf-8", "cp1252"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("latin-1")
 
 
 def parse_srt(path):
-    raw = open(path, "rb").read()
-    for enc in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            content = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    """Le um .srt (UTF-8, UTF-16, Windows-1252...). Tolera numeracao ausente, tempos sem
+    milissegundos e falta de linha em branco entre falas."""
+    with open(path, "rb") as fh:
+        content = _decode_text(fh.read())
+    lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks, cur = [], None
+    for line in lines:
+        m = _TS_LINE.match(line)
+        if m:
+            try:
+                s, e = parse_ts(m.group(1)), parse_ts(m.group(2))
+            except ValueError:
+                continue
+            if cur is not None:
+                blocks.append(cur)
+            cur = {"start": s, "end": e, "lines": []}
+        elif cur is not None:
+            cur["lines"].append(line)
+    if cur is not None:
+        blocks.append(cur)
     cues = []
-    for block in re.split(r"\n\s*\n", content.strip()):
-        lines = block.split("\n")
-        for i, line in enumerate(lines):
-            m = _TS_LINE.search(line)
-            if m:
-                text = "\n".join(x.strip() for x in lines[i + 1:] if x.strip())
-                text = re.sub(r"</?[ibu]>|\{\\[^}]*\}", "", text)  # tira <i>, <b>, {\an8}...
-                if text:
-                    cues.append({"start": parse_ts(m.group(1)), "end": parse_ts(m.group(2)),
-                                 "text": text, "orig": None})
-                break
+    for b in blocks:
+        ls = b["lines"]
+        while ls and not ls[-1].strip():
+            ls.pop()
+        if ls and ls[-1].strip().isdigit():  # numero da proxima fala
+            ls.pop()
+        text = clean_text("\n".join(ls))
+        if text:
+            cues.append({"start": b["start"], "end": b["end"], "text": text, "orig": None})
     return cues
 
 
 # ----------------------------------------------------------------- traducao
-def _google(text, target):
-    url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl="
-           + urllib.parse.quote(target) + "&dt=t&q=" + urllib.parse.quote(text))
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.loads(r.read().decode("utf-8"))
-    return "".join(part[0] for part in data[0] if part and part[0])
+def _google(text, target, timeout=NET_TIMEOUT):
+    """Google Tradutor (endpoint publico). O texto vai no corpo da requisicao (POST, HTTPS)."""
+    url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&dt=t&tl="
+           + urllib.parse.quote(target))
+    data = urllib.parse.urlencode({"q": text}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        payload = json.loads(r.read(5_000_000).decode("utf-8"))
+    out = "".join(part[0] for part in payload[0] if isinstance(part, list) and part
+                  and isinstance(part[0], str))
+    if not out:
+        raise ValueError("resposta vazia")
+    return out
 
 
-def _retry(fn, tries=4):
+def _retry(fn, stop, tries=3):
+    """Tenta de novo (espera 1 s, depois 3 s). Para na hora se o usuario cancelar."""
     for i in range(tries):
+        if stop.is_set():
+            raise Cancelled()
         try:
             return fn()
+        except Cancelled:
+            raise
         except Exception:
             if i == tries - 1:
                 return None
-            time.sleep(2 * (i + 1))
+            if stop.wait(1 + 2 * i):
+                raise Cancelled()
 
 
 def translate_lines(lines, target, progress, stop, log, translator=_google):
-    """Traduz em blocos (uma fala por linha) mantendo a correspondencia com o tempo."""
-    out = list(lines)
+    """Traduz em blocos (uma fala por linha) mantendo a correspondencia com o tempo.
+    Sem internet, desiste rapido e mantem o original."""
+    out = [" ".join((l or "").split()) for l in lines]
     chunks, cur, size = [], [], 0
-    for i, line in enumerate(lines):
-        line = " ".join(line.split())
+    for i, line in enumerate(out):
         if cur and size + len(line) + 1 > 1500:
             chunks.append(cur)
             cur, size = [], 0
@@ -253,27 +419,32 @@ def translate_lines(lines, target, progress, stop, log, translator=_google):
     if cur:
         chunks.append(cur)
 
-    failed = 0
+    net_fail = line_fail = 0
     for ci, ch in enumerate(chunks):
-        if stop.is_set():
-            raise Cancelled()
         joined = "\n".join(l for _, l in ch)
-        res = _retry(lambda: translator(joined, target))
-        parts = res.strip("\n").split("\n") if res else []
-        if len(parts) != len(ch):
+        res = _retry(lambda: translator(joined, target), stop)
+        if res is None:  # falha de rede: nao adianta tentar linha por linha
+            net_fail += 1
+            if ci == 0 or net_fail >= 2:
+                log("  Aviso: não consegui acessar o Google Tradutor (sem internet?). "
+                    "As falas não traduzidas ficaram no idioma original.")
+                return out
+            continue
+        parts = res.strip("\n").split("\n")
+        if len(parts) != len(ch):  # o tradutor juntou/separou linhas: traduz uma a uma
             parts = []
             for _, l in ch:
-                if stop.is_set():
-                    raise Cancelled()
-                t = _retry(lambda l=l: translator(l, target))
+                t = _retry(lambda l=l: translator(l, target), stop, tries=2)
                 if t is None:
-                    failed += 1
+                    line_fail += 1
                 parts.append(t if t else l)
         for (i, _), p in zip(ch, parts):
-            out[i] = p.strip()
+            p = " ".join(p.split())
+            if p:
+                out[i] = p
         progress((ci + 1) / len(chunks))
-    if failed:
-        log(f"  Aviso: {failed} fala(s) não foram traduzidas (sem internet?) e ficaram no original.")
+    if line_fail or net_fail:
+        log(f"  Aviso: {line_fail + net_fail} trecho(s) não foram traduzidos e ficaram no original.")
     return out
 
 
@@ -300,91 +471,171 @@ def probe_duration(path):
     return None
 
 
+def has_real_video(path):
+    """True se o arquivo tem imagem de verdade (capa de MP3 nao conta)."""
+    p = subprocess.run([get_ffmpeg(), "-hide_banner", "-nostdin", "-i", os.path.abspath(path)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=NO_WINDOW)
+    return any("Stream #" in l and "Video:" in l and "attached pic" not in l
+               for l in p.stderr.splitlines())
+
+
 def run_ffmpeg(args, duration, progress, stop, cwd=None):
-    cmd = [get_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
+    cmd = [get_ffmpeg(), "-y", "-hide_banner", "-nostdin", "-loglevel", "error",
            "-nostats", "-progress", "pipe:1"] + args
-    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    p = _popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+               text=True, encoding="utf-8", errors="replace")
     err = []
     t = threading.Thread(target=lambda: err.extend(p.stderr.readlines()), daemon=True)
     t.start()
-    for line in p.stdout:
-        if stop.is_set():
-            p.kill()
-            raise Cancelled()
-        if line.startswith(("out_time_us=", "out_time_ms=")) and duration:
-            try:
-                progress(min(int(line.split("=")[1]) / 1e6 / duration, 1))
-            except ValueError:
-                pass
-    p.wait()
+    try:
+        for line in p.stdout:
+            if stop.is_set():
+                _kill(p)
+                raise Cancelled()
+            if line.startswith(("out_time_us=", "out_time_ms=")) and duration:
+                try:
+                    progress(min(int(line.split("=")[1]) / 1e6 / duration, 1))
+                except ValueError:
+                    pass
+        p.wait()
+    finally:
+        _forget(p)
     t.join(timeout=5)
+    if stop.is_set():
+        raise Cancelled()
     if p.returncode != 0:
         raise RuntimeError("FFmpeg falhou:\n" + "".join(err[-15:]))
 
 
+def _partial_name(out):
+    base, ext = os.path.splitext(out)
+    return f"{base}.parcial{ext}"
+
+
+def _finish_output(tmp_out, out):
+    os.replace(tmp_out, out)
+
+
 def burn_subtitles(video, srt, out, lang, font_size, progress, stop):
+    """Grava a legenda na imagem. Arquivo so de audio vira video com fundo preto.
+    Os metadados do original (ex.: localizacao GPS) nao sao copiados."""
     font = FONT_BY_LANG.get((lang or "").split("-")[0], "Arial")
     style = (f"FontName={font},FontSize={font_size},PrimaryColour=&H00FFFFFF,"
              "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=18")
-    tmp = tempfile.mkdtemp(prefix="legendador_")
+    vf = f"subtitles=legenda.srt:charenc=UTF-8:force_style='{style}'"
+    tmp = make_temp_dir("legendador_")
+    part = _partial_name(out)
     try:
         # Copia com nome simples: evita problemas de caminho do Windows no filtro do FFmpeg
         shutil.copy(srt, os.path.join(tmp, "legenda.srt"))
-        run_ffmpeg(["-i", os.path.abspath(video),
-                    "-vf", f"subtitles=legenda.srt:charenc=UTF-8:force_style='{style}'",
-                    "-map", "0:v:0", "-map", "0:a?",
+        if has_real_video(video):
+            inputs = ["-i", os.path.abspath(video)]
+            maps = ["-map", "0:V:0", "-map", "0:a?"]
+        else:
+            inputs = ["-f", "lavfi", "-i", "color=c=black:s=1280x720:r=25",
+                      "-i", os.path.abspath(video)]
+            maps = ["-map", "0:v", "-map", "1:a:0", "-shortest"]
+        run_ffmpeg(inputs + ["-vf", vf] + maps +
+                   ["-map_metadata", "-1",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-                    os.path.abspath(out)],
+                    os.path.abspath(part)],
                    probe_duration(video), progress, stop, cwd=tmp)
+        _finish_output(part, out)
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        remove_temp_dir(tmp)
 
 
 def mux_subtitles(video, srt, out, lang, lang_name, progress, stop):
+    """Adiciona a legenda como faixa liga/desliga (.mkv), sem recodificar o video."""
     iso = ISO3.get((lang or "").split("-")[0], "und")
-    run_ffmpeg(["-i", os.path.abspath(video), "-i", os.path.abspath(srt),
-                "-map", "0:v", "-map", "0:a?", "-map", "1:0",
-                "-c", "copy", "-c:s", "srt",
-                "-metadata:s:s:0", f"language={iso}", "-metadata:s:s:0", f"title={lang_name}",
-                "-disposition:s:0", "default", os.path.abspath(out)],
-               probe_duration(video), progress, stop)
+    part = _partial_name(out)
+    try:
+        run_ffmpeg(["-i", os.path.abspath(video), "-i", os.path.abspath(srt),
+                    "-map", "0:V", "-map", "0:a?", "-map", "1:0",
+                    "-map_metadata", "-1",
+                    "-c", "copy", "-c:s", "srt",
+                    "-metadata:s:s:0", f"language={iso}", "-metadata:s:s:0", f"title={lang_name}",
+                    "-disposition:s:0", "default", os.path.abspath(part)],
+                   probe_duration(video), progress, stop)
+        _finish_output(part, out)
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
 
 
 def extract_clip_wav(video, start, end, path):
     """Recorta o audio de um trecho para ouvir no editor."""
-    subprocess.run([get_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
+    subprocess.run([get_ffmpeg(), "-y", "-hide_banner", "-nostdin", "-loglevel", "error",
                     "-ss", f"{max(0, start - 0.2):.3f}", "-t", f"{max(0.3, end - start + 0.4):.3f}",
                     "-i", os.path.abspath(video), "-vn", "-ac", "1", "-ar", "22050", path],
-                   check=True, capture_output=True, creationflags=NO_WINDOW)
+                   check=True, capture_output=True, creationflags=NO_WINDOW, timeout=60)
 
 
 # ----------------------------------------------------------------- whisper
 def load_model(name, log):
-    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-    log(f"Carregando o modelo '{name}' (na primeira vez ele é baixado, pode demorar)...")
     from faster_whisper import WhisperModel
-    return WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    kw = dict(device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    try:  # ja baixado: abre sem acessar a internet
+        return WhisperModel(name, local_files_only=True, **kw)
+    except Exception:
+        pass
+    log(f"Baixando o modelo '{name}' (só na primeira vez; pode demorar)...")
+    return WhisperModel(name, **kw)
 
 
-def load_audio_16k(path):
+def load_audio_16k(path, stop=None):
     """Extrai o audio (mono, 16 kHz) com o FFmpeg, no formato que o Whisper usa.
-    Evita depender do leitor de audio do faster-whisper, que quebra com versoes novas do PyAV."""
+    Evita o leitor de audio do faster-whisper, que quebra com versoes novas do PyAV."""
     import numpy as np
-    p = subprocess.run([get_ffmpeg(), "-nostdin", "-loglevel", "error", "-i", os.path.abspath(path),
-                        "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
-                       capture_output=True, creationflags=NO_WINDOW)
+    p = _popen([get_ffmpeg(), "-nostdin", "-loglevel", "error", "-i", os.path.abspath(path),
+                "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err = []
+    t = threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)
+    t.start()
+    buf = bytearray()
+    try:
+        while True:
+            if stop is not None and stop.is_set():
+                _kill(p)
+                raise Cancelled()
+            chunk = p.stdout.read(1 << 20)
+            if not chunk:
+                break
+            buf += chunk
+        p.wait()
+    finally:
+        _forget(p)
+    t.join(timeout=5)
+    if stop is not None and stop.is_set():
+        raise Cancelled()
     if p.returncode != 0:
-        raise RuntimeError("Não consegui ler o áudio do arquivo:\n" + p.stderr.decode("utf-8", "replace")[-800:])
-    audio = np.frombuffer(p.stdout, dtype=np.float32)
-    if audio.size == 0:
+        msg = (err[0] if err else b"").decode("utf-8", "replace")[-800:]
+        raise RuntimeError("Não consegui ler o áudio do arquivo:\n" + msg)
+    if len(buf) % 2:
+        del buf[-1]
+    if not buf:
         raise RuntimeError("O arquivo não tem áudio.")
+    audio = np.frombuffer(buf, dtype=np.int16).astype(np.float32) / 32768.0
+    del buf
     return audio
 
 
 def transcribe(model, path, src_lang, progress, stop, log):
-    audio = load_audio_16k(path)
+    audio = load_audio_16k(path, stop)
+    if stop.is_set():
+        raise Cancelled()
     segments, info = model.transcribe(audio, language=src_lang, vad_filter=True, beam_size=5)
     if src_lang is None:
         log(f"  Idioma detectado: {info.language} ({info.language_probability:.0%} de certeza)")
@@ -392,7 +643,7 @@ def transcribe(model, path, src_lang, progress, stop, log):
     for seg in segments:
         if stop.is_set():
             raise Cancelled()
-        text = seg.text.strip()
+        text = " ".join(seg.text.split())
         if text:
             cues.append({"start": seg.start, "end": seg.end, "text": text, "orig": text})
         if info.duration:
@@ -416,13 +667,16 @@ class Editor(tk.Toplevel):
         self.cur = None
         self._loading = False
         self._finished = False
-        self._tmpdir = tempfile.mkdtemp(prefix="legendador_audio_")
+        self._tmpdir = make_temp_dir("legendador_audio_")
         self._play_n = 0
         self.protocol("WM_DELETE_WINDOW", self.cancel)
         self._build()
         self.refresh(0)
         self.transient(master)
-        self.grab_set()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
         self.focus_set()
 
     # --- montagem
@@ -473,8 +727,8 @@ class Editor(tk.Toplevel):
             ttk.Label(ed, text="Original:").grid(row=row, column=0, sticky="nw", padx=(0, 6))
             self.orig_txt = tk.Text(ed, height=2, wrap="word", font=("Segoe UI", 10), undo=True)
             self.orig_txt.grid(row=row, column=1, sticky="ew", pady=2)
-            ttk.Button(ed, text="Traduzir de novo", command=self.retranslate).grid(
-                row=row, column=2, sticky="n", padx=(6, 0))
+            self.retr_btn = ttk.Button(ed, text="Traduzir de novo", command=self.retranslate)
+            self.retr_btn.grid(row=row, column=2, sticky="n", padx=(6, 0))
             row += 1
         ttk.Label(ed, text="Legenda:").grid(row=row, column=0, sticky="nw", padx=(0, 6))
         self.txt = tk.Text(ed, height=3, wrap="word", font=("Segoe UI", 11), undo=True)
@@ -550,10 +804,14 @@ class Editor(tk.Toplevel):
         i = int(sel[0])
         if i == self.cur:
             return
+        target = self.cues[i]
         if not self.commit():
             self._loading = True
             self.tv.selection_set(str(self.cur))
             self._loading = False
+            return
+        if self._resort():
+            self.refresh(self.cues.index(target))
             return
         self._load(i)
 
@@ -571,15 +829,34 @@ class Editor(tk.Toplevel):
             return False
         c = self.cues[self.cur]
         c["start"], c["end"] = s, e
-        c["text"] = self.txt.get("1.0", "end-1c").strip()
+        c["text"] = clean_text(self.txt.get("1.0", "end-1c"))
         if self.orig_txt:
-            c["orig"] = self.orig_txt.get("1.0", "end-1c").strip()
+            c["orig"] = clean_text(self.orig_txt.get("1.0", "end-1c"))
         self.tv.item(str(self.cur), values=self._row_values(self.cur))
+        return True
+
+    def _resort(self):
+        """Se um tempo editado mudou a ordem, reordena. Devolve True se mudou."""
+        order = sorted(self.cues, key=lambda c: c["start"])
+        if all(a is b for a, b in zip(order, self.cues)):
+            return False
+        self.cues = order
+        return True
+
+    def _commit_sorted(self):
+        """commit() + reordenacao, mantendo a fala atual selecionada."""
+        if self.cur is None:
+            return True
+        c = self.cues[self.cur]
+        if not self.commit():
+            return False
+        if self._resort():
+            self.refresh(self.cues.index(c))
         return True
 
     # --- operacoes
     def merge_next(self):
-        if self.cur is None or not self.commit():
+        if self.cur is None or not self._commit_sorted():
             return
         i = self.cur
         if i + 1 >= len(self.cues):
@@ -593,12 +870,13 @@ class Editor(tk.Toplevel):
         self.refresh(i)
 
     def split(self):
-        if self.cur is None or not self.commit():
+        if self.cur is None or not self._commit_sorted():
             return
         i = self.cur
         c = self.cues[i]
         t1, t2 = split_text_half(c["text"])
         if not t2:
+            messagebox.showinfo(APP, "Esta fala tem uma palavra só; não há onde dividir.", parent=self)
             return
         mid = c["start"] + (c["end"] - c["start"]) * len(t1) / max(1, len(t1) + len(t2))
         o1 = o2 = None
@@ -609,19 +887,20 @@ class Editor(tk.Toplevel):
         self.refresh(i)
 
     def insert_after(self):
-        if self.cues and (self.cur is None or not self.commit()):
-            return
         if not self.cues:
             self.cues.append({"start": 0.0, "end": 2.0, "text": "", "orig": "" if self.translated else None})
             self.refresh(0)
-        else:
-            i = self.cur
-            s = self.cues[i]["end"]
-            nxt = self.cues[i + 1]["start"] if i + 1 < len(self.cues) else None
-            e = nxt if nxt is not None and nxt - s >= 0.5 else s + 2.0
-            self.cues.insert(i + 1, {"start": s, "end": e, "text": "",
-                                     "orig": "" if self.translated else None})
-            self.refresh(i + 1)
+            self.txt.focus_set()
+            return
+        if self.cur is None or not self._commit_sorted():
+            return
+        i = self.cur
+        s = self.cues[i]["end"]
+        nxt = self.cues[i + 1]["start"] if i + 1 < len(self.cues) else None
+        e = nxt if nxt is not None and nxt - s >= 0.5 else s + 2.0
+        self.cues.insert(i + 1, {"start": s, "end": e, "text": "",
+                                 "orig": "" if self.translated else None})
+        self.refresh(i + 1)
         self.txt.focus_set()
 
     def delete(self):
@@ -633,21 +912,37 @@ class Editor(tk.Toplevel):
         self.refresh(i)
 
     def retranslate(self):
-        if not (self.orig_txt and self.target):
+        """Traduz a fala de novo sem travar a janela (a internet pode demorar)."""
+        if not (self.orig_txt and self.target) or self.cur is None:
             return
-        src = self.orig_txt.get("1.0", "end-1c").strip()
+        src = " ".join(self.orig_txt.get("1.0", "end-1c").split())
         if not src:
             return
-        self.config(cursor="watch")
-        self.update_idletasks()
-        try:
-            t = _google(" ".join(src.split()), self.target)
-            self.txt.delete("1.0", "end")
-            self.txt.insert("1.0", t.strip())
-        except Exception as e:
-            messagebox.showerror(APP, f"Não consegui traduzir agora (internet?).\n{e}", parent=self)
-        finally:
-            self.config(cursor="")
+        cue = self.cues[self.cur]
+        res = {}
+
+        def work():
+            try:
+                res["t"] = _google(src, self.target)
+            except Exception as e:
+                res["e"] = e
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        self.retr_btn.config(state="disabled", text="Traduzindo...")
+
+        def check():
+            if self._finished:
+                return
+            if th.is_alive():
+                self.after(150, check)
+                return
+            self.retr_btn.config(state="normal", text="Traduzir de novo")
+            if "e" in res:
+                messagebox.showerror(APP, f"Não consegui traduzir agora (internet?).\n{res['e']}", parent=self)
+            elif self.cur is not None and self.cues[self.cur] is cue:
+                self.txt.delete("1.0", "end")
+                self.txt.insert("1.0", res["t"].strip())
+        self.after(150, check)
 
     # --- audio
     def play(self):
@@ -687,13 +982,13 @@ class Editor(tk.Toplevel):
         except Exception:
             pass
         self.destroy()
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+        remove_temp_dir(self._tmpdir)
         self.on_done(result)
 
     def finish(self):
         if not self.commit():
             return
-        cues = [c for c in self.cues if (c.get("text") or "").strip()]
+        cues = [c for c in self.cues if clean_text(c.get("text"))]
         if not cues:
             messagebox.showerror(APP, "A legenda ficou vazia.", parent=self)
             return
@@ -709,7 +1004,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP)
-        self.minsize(660, 600)
+        self.minsize(660, 620)
         self.files = []
         self.last_output_dir = None
         self.msgs = queue.Queue()
@@ -717,6 +1012,7 @@ class App(tk.Tk):
         self.worker = None
         self._loaded = None
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
 
     def _combo(self, parent, row, label, options):
@@ -739,16 +1035,19 @@ class App(tk.Tk):
 
         self.src_var = self._combo(f, 1, "Idioma falado:", SRC_LANGS)
         self.tgt_var = self._combo(f, 2, "Traduzir para:", TGT_LANGS)
-        self.model_var = self._combo(f, 3, "Precisão:", MODELS)
-        self.out_var = self._combo(f, 4, "Resultado:", OUTPUTS)
-        self.size_var = self._combo(f, 5, "Tamanho da letra:", FONT_SIZES)
+        ttk.Label(f, text="Para traduzir, o texto das falas é enviado ao Google Tradutor. "
+                          "A transcrição acontece só no seu PC.",
+                  foreground="#666").grid(row=3, column=1, columnspan=2, sticky="w")
+        self.model_var = self._combo(f, 4, "Precisão:", MODELS)
+        self.out_var = self._combo(f, 5, "Resultado:", OUTPUTS)
+        self.size_var = self._combo(f, 6, "Tamanho da letra:", FONT_SIZES)
 
         self.review_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Abrir o editor para revisar a legenda antes de salvar",
-                        variable=self.review_var).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 4))
+                        variable=self.review_var).grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 4))
 
         bar = ttk.Frame(f)
-        bar.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(8, 4))
+        bar.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(8, 4))
         self.start_btn = ttk.Button(bar, text="Iniciar", command=self.start)
         self.start_btn.pack(side="left")
         self.cancel_btn = ttk.Button(bar, text="Cancelar", command=self.cancel, state="disabled")
@@ -758,20 +1057,20 @@ class App(tk.Tk):
         self.open_btn.pack(side="right")
 
         bar2 = ttk.Frame(f)
-        bar2.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        bar2.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(2, 4))
         self.existing_btn = ttk.Button(bar2, text="Usar uma legenda .srt que já tenho...",
                                        command=self.start_existing)
         self.existing_btn.pack(side="left")
         ttk.Label(bar2, text="(pula a transcrição e a tradução)", foreground="#666").pack(side="left", padx=6)
 
         self.stage_var = tk.StringVar(value="Pronto.")
-        ttk.Label(f, textvariable=self.stage_var).grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        ttk.Label(f, textvariable=self.stage_var).grid(row=10, column=0, columnspan=3, sticky="w", pady=(6, 2))
         self.pbar = ttk.Progressbar(f, maximum=100)
-        self.pbar.grid(row=10, column=0, columnspan=3, sticky="ew")
+        self.pbar.grid(row=11, column=0, columnspan=3, sticky="ew")
 
         self.log_box = tk.Text(f, height=10, wrap="word", state="disabled", font=("Consolas", 9))
-        self.log_box.grid(row=11, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
-        f.rowconfigure(11, weight=1)
+        self.log_box.grid(row=12, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
+        f.rowconfigure(12, weight=1)
 
     @staticmethod
     def _value(var, options):
@@ -792,7 +1091,13 @@ class App(tk.Tk):
     def pick(self):
         files = filedialog.askopenfilenames(title="Escolha o(s) vídeo(s)", filetypes=VIDEO_TYPES)
         if files:
-            self.files = list(files)
+            seen, uniq = set(), []
+            for f in files:
+                k = os.path.normcase(os.path.abspath(f))
+                if k not in seen:
+                    seen.add(k)
+                    uniq.append(f)
+            self.files = uniq
             self.file_var.set(self.files[0] if len(self.files) == 1
                               else f"{len(self.files)} arquivos escolhidos")
 
@@ -830,6 +1135,19 @@ class App(tk.Tk):
     def cancel(self):
         self.stop.set()
         self.stage_var.set("Cancelando...")
+        with _REG_LOCK:
+            procs = list(_ACTIVE_PROCS)
+        for p in procs:
+            _kill(p)
+
+    def _on_close(self):
+        if self.worker and self.worker.is_alive():
+            if not messagebox.askyesno(APP, "Um trabalho está em andamento.\n"
+                                            "Cancelar e fechar? O que ainda não foi salvo será perdido."):
+                return
+            self.stop.set()
+        cleanup_all()
+        self.destroy()
 
     def open_folder(self):
         if self.last_output_dir and os.name == "nt":
@@ -851,48 +1169,64 @@ class App(tk.Tk):
         ev, ans = threading.Event(), {}
         self.msgs.put(("edit", (cues, video, translated, target, ev, ans)))
         self.stage("Aguardando a revisão no editor...")
-        ev.wait()
+        while not ev.wait(0.2):
+            if self.stop.is_set():
+                raise Cancelled()
         return ans.get("cues")
+
+    def _handle(self, kind, data):
+        if kind == "log":
+            self.log_box.config(state="normal")
+            self.log_box.insert("end", data + "\n")
+            self.log_box.see("end")
+            self.log_box.config(state="disabled")
+        elif kind == "stage":
+            self.stage_var.set(data)
+        elif kind == "progress":
+            self.pbar["value"] = data
+        elif kind == "edit":
+            cues, video, translated, target, ev, ans = data
+
+            def done(result, ev=ev, ans=ans):
+                ans["cues"] = result
+                ev.set()
+            try:
+                Editor(self, cues, video, translated, target, done)
+            except Exception as e:
+                self._handle("log", f"ERRO ao abrir o editor: {e}")
+                done(None)
+        elif kind == "done":
+            self.start_btn.config(state="normal")
+            self.existing_btn.config(state="normal")
+            self.cancel_btn.config(state="disabled")
+            if self.last_output_dir:
+                self.open_btn.config(state="normal")
+            if data:
+                messagebox.showinfo(APP, data)
 
     def _poll(self):
         try:
             while True:
-                kind, data = self.msgs.get_nowait()
-                if kind == "log":
-                    self.log_box.config(state="normal")
-                    self.log_box.insert("end", data + "\n")
-                    self.log_box.see("end")
-                    self.log_box.config(state="disabled")
-                elif kind == "stage":
-                    self.stage_var.set(data)
-                elif kind == "progress":
-                    self.pbar["value"] = data
-                elif kind == "edit":
-                    cues, video, translated, target, ev, ans = data
-
-                    def done(result, ev=ev, ans=ans):
-                        ans["cues"] = result
-                        ev.set()
-                    Editor(self, cues, video, translated, target, done)
-                elif kind == "done":
-                    self.start_btn.config(state="normal")
-                    self.existing_btn.config(state="normal")
-                    self.cancel_btn.config(state="disabled")
-                    if self.last_output_dir:
-                        self.open_btn.config(state="normal")
-                    if data:
-                        messagebox.showinfo(APP, data)
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
+                try:
+                    kind, data = self.msgs.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle(kind, data)
+                except Exception:
+                    traceback.print_exc()
+        finally:
+            try:
+                self.after(100, self._poll)
+            except tk.TclError:
+                pass  # janela fechada
 
     # --- trabalho
     def _run(self, job, *args):
         final = None
         try:
             self.stage("Preparando...")
-            job(*args)
-            final = "Concluído! Clique em 'Abrir pasta do resultado' para ver os arquivos."
+            final = job(*args) or "Concluído! Clique em 'Abrir pasta do resultado' para ver os arquivos."
             self.stage("Concluído.")
             self.progress(1)
         except Cancelled:
@@ -906,27 +1240,62 @@ class App(tk.Tk):
         self.msgs.put(("done", final))
 
     def _model(self, name):
-        if self._loaded is None or self._loaded[0] != name:
-            self._loaded = (name, load_model(name, self.log))
-        return self._loaded[1]
+        if self._loaded is not None and self._loaded[0] == name:
+            return self._loaded[1]
+        self._loaded = None  # libera o modelo anterior antes de carregar outro
+        self.log(f"Carregando o modelo '{name}'...")
+        res = {}
+
+        def work():
+            try:
+                res["m"] = load_model(name, self.log)
+            except BaseException as e:
+                res["e"] = e
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while th.is_alive():
+            if self.stop.is_set():
+                raise Cancelled()
+            th.join(0.2)
+        if "e" in res:
+            raise res["e"]
+        self._loaded = (name, res["m"])
+        return res["m"]
 
     def _job_transcribe(self, files, cfg):
+        errors = []
         for n, video in enumerate(files, 1):
             tag = f"[{n}/{len(files)}] " if len(files) > 1 else ""
             self.log(f"\n{tag}{os.path.basename(video)}")
-            self._process(video, cfg, tag)
+            try:
+                self._process(video, cfg, tag, files)
+            except Cancelled:
+                raise
+            except Exception as e:
+                errors.append(os.path.basename(video))
+                self.log(f"  ERRO neste arquivo: {e}")
+                self.log("  " + traceback.format_exc().strip().splitlines()[-1])
+        if errors:
+            ok = len(files) - len(errors)
+            return (f"Terminado: {ok} de {len(files)} arquivo(s) deram certo.\n"
+                    f"Com erro: {', '.join(errors)}\nVeja os detalhes na caixa de mensagens.")
+        return None
 
-    def _process(self, video, cfg, tag):
+    def _process(self, video, cfg, tag, all_inputs):
         base, _ = os.path.splitext(video)
-        self.last_output_dir = os.path.dirname(os.path.abspath(video))
+        folder = os.path.dirname(os.path.abspath(video))
+        check_writable(folder)
+        self.last_output_dir = folder
 
         model = self._model(cfg["model"])
+        if self.stop.is_set():
+            raise Cancelled()
         self.stage(f"{tag}Etapa 1: transcrevendo o áudio...")
         cues, spoken = transcribe(model, video, cfg["src"], self.progress, self.stop, self.log)
         if not cues:
             self.log("  Nenhuma fala encontrada neste arquivo.")
             return
-        orig_srt = f"{base}.{spoken}.srt"
+        orig_srt = unique_path(f"{base}.{spoken}.srt", all_inputs)
         write_srt(cues, orig_srt, key="orig")
         self.log(f"  Transcrição salva: {os.path.basename(orig_srt)}")
 
@@ -937,7 +1306,7 @@ class App(tk.Tk):
             texts = translate_lines([c["orig"] for c in cues], tgt, self.progress, self.stop, self.log)
             for c, t in zip(cues, texts):
                 c["text"] = t
-            srt = f"{base}.{tgt}.srt"
+            srt = unique_path(f"{base}.{tgt}.srt", all_inputs)
             lang, lang_name = tgt, cfg["tgt_name"]
         else:
             if tgt:
@@ -952,8 +1321,9 @@ class App(tk.Tk):
             if edited is None:
                 if translated:
                     write_srt(cues, srt)
-                self.log("  Parado no editor, como pedido. Os arquivos .srt sem a revisão ficaram salvos.")
-                return
+                    self.log(f"  Tradução sem revisão salva: {os.path.basename(srt)}")
+                self.log("  Parado no editor, como pedido.")
+                raise Cancelled()
             cues = edited
             if translated:
                 write_srt(cues, orig_srt, key="orig")
@@ -964,7 +1334,7 @@ class App(tk.Tk):
         elif cfg["review"]:
             self.log(f"  Legenda revisada salva: {os.path.basename(srt)}")
 
-        self._render(video, srt, cfg, lang, lang_name, tag)
+        self._render(video, srt, cfg, lang, lang_name, tag, all_inputs)
 
     def _job_existing(self, video, srt_in, cfg):
         self.log(os.path.basename(srt_in))
@@ -972,34 +1342,47 @@ class App(tk.Tk):
         if not cues:
             raise RuntimeError("Não encontrei falas nesse arquivo .srt.")
         self.log(f"  {len(cues)} falas lidas.")
-        srt = srt_in
+        out_dir = os.path.dirname(os.path.abspath(video or srt_in))
+        check_writable(out_dir)
+        self.last_output_dir = out_dir
+        inputs = [p for p in (video, srt_in) if p]
         if cfg["review"]:
             edited = self.ask_edit(cues, video, False, None)
             if edited is None:
                 self.log("  Parado no editor, como pedido. Nada foi alterado.")
-                return
-            srt = os.path.splitext(srt_in)[0] + "_editado.srt"
-            write_srt(edited, srt)
+                raise Cancelled()
             cues = edited
-            self.log(f"  Legenda revisada salva: {os.path.basename(srt)}")
-        self.last_output_dir = os.path.dirname(os.path.abspath(video or srt))
-        if not video:
-            return
-        lang = cfg["tgt"]
-        if lang is None:
-            lang = "zh" if is_cjk(" ".join(c["text"] for c in cues)) else None
-        self._render(video, srt, cfg, lang, cfg["tgt_name"] if cfg["tgt"] else "Legenda", "")
+            base = re.sub(r"_editado( \(\d+\))?$", "", os.path.splitext(srt_in)[0])
+            saved = unique_path(base + "_editado.srt", inputs)
+            write_srt(cues, saved)
+            self.log(f"  Legenda revisada salva: {os.path.basename(saved)}")
+        if not video or cfg["out"] == "srt":
+            return None
+        # Sempre grava a partir de uma copia normalizada (UTF-8, sem marcas de formatacao)
+        tmp = make_temp_dir("legendador_srt_")
+        try:
+            norm = os.path.join(tmp, "legenda.srt")
+            write_srt(cues, norm)
+            lang = detect_script(" ".join(c["text"] for c in cues))
+            self._render(video, norm, cfg, lang, "Legenda", "", inputs)
+        finally:
+            remove_temp_dir(tmp)
+        return None
 
-    def _render(self, video, srt, cfg, lang, lang_name, tag):
+    def _render(self, video, srt, cfg, lang, lang_name, tag, all_inputs):
         if cfg["out"] == "srt":
             return
         base, _ = os.path.splitext(video)
-        if cfg["out"] == "burn":
-            out = f"{base}_legendado.mp4"
+        mode = cfg["out"]
+        if mode == "soft" and not has_real_video(video):
+            self.log("  Arquivo só de áudio: vou gerar um vídeo com fundo preto e a legenda gravada.")
+            mode = "burn"
+        if mode == "burn":
+            out = unique_path(f"{base}_legendado.mp4", all_inputs)
             self.stage(f"{tag}Etapa 3: gravando a legenda no vídeo...")
             burn_subtitles(video, srt, out, lang, cfg["size"], self.progress, self.stop)
         else:
-            out = f"{base}_legendado.mkv"
+            out = unique_path(f"{base}_legendado.mkv", all_inputs)
             self.stage(f"{tag}Etapa 3: adicionando a faixa de legenda...")
             mux_subtitles(video, srt, out, lang, lang_name, self.progress, self.stop)
         self.log(f"  Vídeo pronto: {os.path.basename(out)}")
@@ -1007,10 +1390,9 @@ class App(tk.Tk):
 
 # ----------------------------------------------------------------- autoteste
 def _gray_frame(video, t, w=640, h=360):
-    out = subprocess.run([get_ffmpeg(), "-loglevel", "error", "-ss", f"{t:.2f}", "-i", video,
-                          "-frames:v", "1", "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-                         capture_output=True, check=True, creationflags=NO_WINDOW).stdout
-    return out
+    return subprocess.run([get_ffmpeg(), "-nostdin", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", video,
+                           "-frames:v", "1", "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                          capture_output=True, check=True, creationflags=NO_WINDOW).stdout
 
 
 def _changed_pixels(a, b, t, w=640, h=360):
@@ -1043,11 +1425,12 @@ def selftest(outdir, speech=None):
 
         video = os.path.join(outdir, "video de teste.mp4")
         audio = ["-i", speech] if speech else ["-f", "lavfi", "-i", "sine=frequency=440:duration=6"]
-        subprocess.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+        subprocess.run([ff, "-y", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
                         "testsrc2=size=640x360:rate=25:duration=60", *audio, "-shortest",
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", video],
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        "-metadata", "location=-01.4558-048.4902/", video],
                        check=True, creationflags=NO_WINDOW)
-        rep("OK", f"vídeo de teste criado ({probe_duration(video):.1f} s)")
+        rep("OK", f"vídeo de teste criado ({probe_duration(video):.1f} s, com GPS falso nos metadados)")
 
         cues = []
         if speech:
@@ -1055,13 +1438,14 @@ def selftest(outdir, speech=None):
             cues, lang = transcribe(model, video, None, nop, stop, nop)
             rep("OK" if cues else "FALHA", f"transcrição [{lang}]: " + " | ".join(c["orig"] for c in cues))
             if cues:
-                try:
-                    texts = [_google(c["orig"], "pt") for c in cues]
+                logs = []
+                texts = translate_lines([c["orig"] for c in cues], "pt", nop, stop, logs.append)
+                if logs:
+                    rep("AVISO", "tradução: " + " ".join(logs))
+                else:
                     for c, t in zip(cues, texts):
                         c["text"] = t
-                    rep("OK", "tradução para pt: " + " | ".join(texts))
-                except Exception as e:
-                    rep("AVISO", f"tradução indisponível nesta máquina: {e}")
+                    rep("OK", "tradução para pt (POST): " + " | ".join(texts))
         if not cues:
             cues = [{"start": 0.3, "end": 5.5, "text": "Teste de legenda: ação, informação, você", "orig": None}]
 
@@ -1073,6 +1457,10 @@ def selftest(outdir, speech=None):
         bottom, top = _changed_pixels(video, out, t_mid)
         rep("OK" if bottom > 400 and bottom > 3 * top else "FALHA",
             f"legenda gravada no vídeo (pixels alterados: embaixo {bottom}, em cima {top})")
+        meta = subprocess.run([ff, "-hide_banner", "-i", out], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace").stderr
+        rep("FALHA" if "048.4902" in meta else "OK", "metadados de localização removidos do vídeo final")
+        rep("OK" if not os.path.exists(_partial_name(out)) else "FALHA", "sem arquivo .parcial sobrando")
 
         zh_srt = os.path.join(outdir, "teste_zh.srt")
         write_srt([{"start": 0.3, "end": 5.5, "text": "铁路工程课程，欢迎大家", "orig": None}], zh_srt)
@@ -1089,6 +1477,13 @@ def selftest(outdir, speech=None):
         with av.open(mkv) as c:
             n_sub = len(c.streams.subtitles)
         rep("OK" if n_sub == 1 else "FALHA", f"faixa de legenda no .mkv ({n_sub} faixa)")
+
+        mp3 = os.path.join(outdir, "so audio.mp3")
+        subprocess.run([ff, "-y", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=4",
+                        mp3], check=True, creationflags=NO_WINDOW)
+        mp3_out = os.path.join(outdir, "so audio_legendado.mp4")
+        burn_subtitles(mp3, srt, mp3_out, "pt", 18, nop, stop)
+        rep("OK" if has_real_video(mp3_out) else "FALHA", "arquivo só de áudio vira vídeo legendado")
 
         back = parse_srt(srt)
         rep("OK" if len(back) >= 1 else "FALHA", f"leitura de .srt ({len(back)} falas)")

@@ -1,2 +1,2 @@
-faster-whisper>=1.1.0
-imageio-ffmpeg>=0.5.1
+faster-whisper==1.2.1
+imageio-ffmpeg==0.8.2

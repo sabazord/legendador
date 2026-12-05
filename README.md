@@ -13,7 +13,13 @@ Programa para Windows que transcreve, traduz e coloca legenda em vídeos. Gratui
 Baixe `Legendador-Windows.zip` na página [Releases](https://github.com/sabazord/legendador/releases/latest), extraia e abra `Legendador.exe`.
 Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações** > **Executar assim mesmo** (o programa não é assinado digitalmente).
 
-O `.exe` é gerado e testado automaticamente pelo GitHub Actions a partir deste código ([workflow](.github/workflows/windows.yml)).
+O `.exe` é gerado e testado automaticamente pelo GitHub Actions a partir deste código ([workflow](.github/workflows/windows.yml)). Cada versão publicada traz o arquivo `.sha256` para conferir o download.
+
+## Privacidade
+
+- A transcrição roda só no seu PC.
+- Para traduzir, o texto das falas é enviado ao Google Tradutor (HTTPS). Escolha "Não traduzir" para nada sair do PC (além do download do modelo, na primeira vez).
+- O vídeo final não leva os metadados do original (por exemplo, a localização GPS gravada pelo celular).
 
 ## Rodar pelo código-fonte (com Python)
 

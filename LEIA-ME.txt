@@ -9,7 +9,8 @@ COMO INSTALAR (so na primeira vez)
    MARQUE "Add python.exe to PATH".
 3. Clique duas vezes em "Abrir Legendador.bat".
    Na primeira vez ele instala os componentes (algumas centenas de MB, alguns minutos).
-   Das proximas vezes ele abre direto.
+   Das proximas vezes ele abre direto. Se a instalacao for interrompida,
+   ele instala de novo na proxima vez.
 
 COMO USAR
 1. "Escolher..." -> selecione um ou varios videos (ou audios).
@@ -48,6 +49,10 @@ Na mesma pasta do video:
   nome_legendado.mp4/mkv video final
 
 BOM SABER
+- Nada e sobrescrito: se o arquivo ja existe, o novo ganha " (2)", " (3)"...
+- O video final nao leva os metadados do original (ex.: localizacao GPS
+  gravada pelo celular).
+- Arquivo so de audio (mp3, wav...) vira video com fundo preto e legenda.
 - A transcricao roda 100% no seu PC. A traducao usa o Google Tradutor e
   precisa de internet. Sem internet, as falas ficam no idioma original.
 - Tempo aproximado com "small" num PC comum: 0,5 a 1x a duracao do video

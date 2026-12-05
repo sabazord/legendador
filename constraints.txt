@@ -1,0 +1,27 @@
+# Versões exatas de todas as dependências (testadas). Usado com: pip install -r requirements.txt -c constraints.txt
+# Assim uma versão nova de algum pacote não entra sem ser testada.
+anyio==4.16.0
+av==19.0.2; python_version >= "3.12"
+av==18.1.1; python_version < "3.12"
+click==8.5.1
+colorama==0.4.6
+ctranslate2==4.9.2
+filelock==4.3.3
+flatbuffers==25.12.19
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.0
+httpcore2==2.18.0
+httpx2==2.18.0
+huggingface_hub==2.6.0
+idna==3.21
+numpy==2.5.5; python_version >= "3.12"
+numpy==2.4.6; python_version < "3.12"
+onnxruntime==1.32.0
+packaging==26.4
+protobuf==7.36.2
+PyYAML==6.0.4
+tokenizers==0.23.3
+tqdm==4.70.1
+truststore==0.10.5
+typing_extensions==4.16.0

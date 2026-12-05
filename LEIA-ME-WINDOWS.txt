@@ -10,6 +10,8 @@ COMO ABRIR
    "Mais informacoes" e depois "Executar assim mesmo". O aviso aparece
    porque o programa nao tem assinatura digital paga; o codigo e aberto em
    https://github.com/sabazord/legendador
+   Para conferir o download: na pagina Releases ha o arquivo .sha256;
+   no PowerShell, Get-FileHash Legendador-Windows.zip deve dar o mesmo codigo.
 
 PRIMEIRO USO
 - Na primeira transcricao o modelo do Whisper e baixado da internet
@@ -32,6 +34,10 @@ ARQUIVOS GERADOS (na pasta do video)
   nome_legendado.mp4/mkv   video final
 
 BOM SABER
+- Nada e sobrescrito: se o arquivo ja existe, o novo ganha " (2)", " (3)"...
+- O video final nao leva os metadados do original (ex.: localizacao GPS
+  gravada pelo celular).
+- Arquivo so de audio (mp3, wav...) vira video com fundo preto e legenda.
 - Transcricao: 100% no seu PC. Traducao: Google Tradutor (precisa de
   internet; o texto das falas e enviado ao Google).
 - Para remover: apague a pasta do programa e, se quiser, a pasta
