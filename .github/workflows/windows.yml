@@ -1,11 +1,19 @@
 name: Gerar versão Windows (.exe)
 
-# Roda quando uma versão é marcada (tag v1.2.0, por exemplo) ou manualmente
-# na aba Actions > "Gerar versão Windows (.exe)" > Run workflow.
+# - A cada atualização do código: gera e testa o .exe (fica em Actions > Artifacts).
+# - Para publicar na página Releases: aba Actions > "Gerar versão Windows (.exe)"
+#   > Run workflow (escolha o número da versão).
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+    paths-ignore: ["**.md", "LEIA-ME.txt"]
   workflow_dispatch:
+    inputs:
+      versao:
+        description: "Número da versão a publicar (ex.: v1.0.0)"
+        required: true
+        default: "v1.0.0"
 
 permissions:
   contents: write
@@ -61,17 +69,20 @@ jobs:
           Compress-Archive -Path dist\Legendador -DestinationPath Legendador-Windows.zip
           "Tamanho: {0:N0} MB" -f ((Get-Item Legendador-Windows.zip).Length / 1MB)
 
-      - name: Guardar o zip (execução manual)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Guardar o zip (Actions > Artifacts)
         uses: actions/upload-artifact@v4
         with:
           name: Legendador-Windows
           path: Legendador-Windows.zip
 
       - name: Publicar na página Releases
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.versao || github.ref_name }}
+          name: Legendador ${{ github.event.inputs.versao || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
           files: Legendador-Windows.zip
           body: |
             **Download:** `Legendador-Windows.zip` (em Assets, abaixo). Não precisa de Python.
