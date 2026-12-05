@@ -57,10 +57,17 @@ jobs:
           $argList = @("--selftest", "$PWD\autoteste")
           if (Test-Path fala.wav) { $argList += "$PWD\fala.wav" }
           $p = Start-Process -FilePath "dist\Legendador\Legendador.exe" -ArgumentList $argList -Wait -PassThru
-          Get-Content autoteste\relatorio.txt
-          "## Autoteste do Legendador.exe" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          Get-Content autoteste\relatorio.txt | ForEach-Object { "- $_" } | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          if ($p.ExitCode -ne 0) { Write-Error "Autoteste falhou (codigo $($p.ExitCode))"; exit 1 }
+          if (Test-Path autoteste\relatorio.txt) {
+            $rel = Get-Content autoteste\relatorio.txt -Encoding utf8
+            $rel
+            "## Autoteste do Legendador.exe" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+            $rel | ForEach-Object { "- $_" } | Out-File -Append $env:GITHUB_STEP_SUMMARY
+            $kind = if ($p.ExitCode -ne 0) { "error" } else { "notice" }
+            "::${kind} title=Autoteste (codigo $($p.ExitCode))::" + (($rel -join "`n").Replace("%", "%25").Replace("`r", "").Replace("`n", "%0A"))
+          } else {
+            "::error title=Autoteste::O .exe terminou (codigo $($p.ExitCode)) sem gerar o relatorio"
+          }
+          if ($p.ExitCode -ne 0) { exit 1 }
 
       - name: Empacotar
         shell: pwsh
