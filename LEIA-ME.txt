@@ -1,0 +1,41 @@
+LEGENDADOR - legenda e traducao automatica, gratis e sem marca d'agua
+=====================================================================
+
+COMO INSTALAR (so na primeira vez)
+1. Extraia esta pasta em algum lugar fixo (ex.: Documentos\Legendador).
+   Nao rode de dentro do .zip.
+2. Se ainda nao tiver o Python: baixe o Python 3.12 em
+   https://www.python.org/downloads/  e, na primeira tela do instalador,
+   MARQUE "Add python.exe to PATH".
+3. Clique duas vezes em "Abrir Legendador.bat".
+   Na primeira vez ele instala os componentes (algumas centenas de MB, alguns minutos).
+   Das proximas vezes ele abre direto.
+
+COMO USAR
+1. "Escolher..." -> selecione um ou varios videos (ou audios).
+2. Idioma falado: deixe em "Detectar automaticamente" ou escolha.
+3. Traduzir para: o idioma da legenda.
+4. Precisao: "small" e o melhor equilibrio. Na primeira vez que usar cada
+   opcao, o modelo e baixado (small ~500 MB, medium ~1,5 GB).
+5. Resultado:
+   - Legenda gravada na imagem (.mp4): aparece sempre, bom para redes sociais.
+   - Faixa liga/desliga (.mkv): muito rapido, nao recodifica o video;
+     o player (VLC etc.) mostra/esconde a legenda.
+   - So o .srt: arquivo de legenda para usar em outro lugar (YouTube, editor).
+6. Iniciar. Com a revisao marcada, a legenda abre no Bloco de Notas antes de
+   ir para o video: corrija, salve, feche e clique OK.
+
+ONDE FICAM OS ARQUIVOS
+Na mesma pasta do video:
+  nome.en.srt            transcricao no idioma falado
+  nome.pt.srt            legenda traduzida
+  nome_legendado.mp4/mkv video final
+
+BOM SABER
+- A transcricao roda 100% no seu PC. A traducao usa o Google Tradutor e
+  precisa de internet. Sem internet, as falas ficam no idioma original.
+- Tempo aproximado com "small" num PC comum: 0,5 a 1x a duracao do video
+  para transcrever, mais o tempo de gravar a legenda (similar).
+- Revise nomes proprios e termos tecnicos: a traducao automatica erra.
+- Se der erro na instalacao, verifique a internet e abra o .bat de novo.
+  Se o seu Python for muito novo (3.14+), instale tambem o 3.12.
