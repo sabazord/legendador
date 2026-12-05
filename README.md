@@ -8,7 +8,14 @@ Programa para Windows que transcreve, traduz e coloca legenda em vídeos. Gratui
 - **Editor de legenda:** tabela com tempos, original e tradução; ouvir o trecho, juntar, dividir, apagar, traduzir de novo
 - **Legenda pronta:** grava no vídeo um .srt que você já tem, sem transcrever de novo
 
-## Como usar
+## Download (Windows, sem Python)
+
+Baixe `Legendador-Windows.zip` na página [Releases](https://github.com/sabazord/legendador/releases/latest), extraia e abra `Legendador.exe`.
+Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações** > **Executar assim mesmo** (o programa não é assinado digitalmente).
+
+O `.exe` é gerado e testado automaticamente pelo GitHub Actions a partir deste código ([workflow](.github/workflows/windows.yml)).
+
+## Rodar pelo código-fonte (com Python)
 
 1. Baixe o repositório (Code > Download ZIP) e extraia numa pasta fixa.
 2. Tenha o Python 3.12 instalado (marque "Add python.exe to PATH" no instalador).

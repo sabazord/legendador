@@ -1,0 +1,38 @@
+LEGENDADOR - versao Windows (nao precisa de Python)
+===================================================
+
+COMO ABRIR
+1. Extraia o zip numa pasta fixa (ex.: Documentos\Legendador).
+   Nao rode de dentro do .zip.
+2. Abra Legendador.exe (pode criar um atalho na Area de Trabalho:
+   botao direito > Enviar para > Area de trabalho).
+3. Se aparecer "O Windows protegeu o computador": clique em
+   "Mais informacoes" e depois "Executar assim mesmo". O aviso aparece
+   porque o programa nao tem assinatura digital paga; o codigo e aberto em
+   https://github.com/sabazord/legendador
+
+PRIMEIRO USO
+- Na primeira transcricao o modelo do Whisper e baixado da internet
+  (small ~500 MB; medium ~1,5 GB). Depois fica salvo no PC.
+
+COMO USAR
+1. "Escolher..." -> um ou varios videos (ou audios).
+2. Idioma falado (ou automatico), idioma da legenda, precisao, resultado.
+3. Iniciar. Com a revisao marcada, o EDITOR abre antes de salvar:
+   - clique numa fala para editar texto e tempos (00:01:02,500);
+   - duplo clique ou "Ouvir trecho" toca o audio da fala;
+   - juntar, dividir, nova fala, apagar, traduzir de novo;
+   - Concluir aplica tudo.
+4. "Usar uma legenda .srt que ja tenho..." grava no video uma legenda
+   pronta, sem transcrever de novo.
+
+ARQUIVOS GERADOS (na pasta do video)
+  nome.en.srt              transcricao no idioma falado
+  nome.pt.srt              legenda traduzida
+  nome_legendado.mp4/mkv   video final
+
+BOM SABER
+- Transcricao: 100% no seu PC. Traducao: Google Tradutor (precisa de
+  internet; o texto das falas e enviado ao Google).
+- Para remover: apague a pasta do programa e, se quiser, a pasta
+  C:\Users\<voce>\.cache\huggingface (modelos baixados).

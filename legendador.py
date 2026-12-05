@@ -6,6 +6,7 @@ a traducao usa o Google Tradutor (precisa de internet).
 """
 import os
 import re
+import sys
 import json
 import time
 import queue
@@ -24,6 +25,14 @@ try:
     import winsound  # so existe no Windows (usado para ouvir trechos no editor)
 except ImportError:
     winsound = None
+
+# Sem janela de terminal (pythonw / .exe) o Python nao tem saida de texto;
+# algumas bibliotecas (barras de progresso do download do modelo) quebrariam.
+for _name in ("stdout", "stderr"):
+    if getattr(sys, _name) is None:
+        setattr(sys, _name, open(os.devnull, "w", encoding="utf-8"))
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 APP = "Legendador"
 
@@ -980,7 +989,107 @@ class App(tk.Tk):
         self.log(f"  Vídeo pronto: {os.path.basename(out)}")
 
 
+# ----------------------------------------------------------------- autoteste
+def _gray_frame(video, t, w=640, h=360):
+    out = subprocess.run([get_ffmpeg(), "-loglevel", "error", "-ss", f"{t:.2f}", "-i", video,
+                          "-frames:v", "1", "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                         capture_output=True, check=True, creationflags=NO_WINDOW).stdout
+    return out
+
+
+def _changed_pixels(a, b, t, w=640, h=360):
+    """Pixels que mudaram no terco de baixo e no terco de cima (controle)."""
+    fa, fb = _gray_frame(a, t, w, h), _gray_frame(b, t, w, h)
+    third = w * (h // 3)
+    top = sum(1 for x, y in zip(fa[:third], fb[:third]) if abs(x - y) > 60)
+    bottom = sum(1 for x, y in zip(fa[-third:], fb[-third:]) if abs(x - y) > 60)
+    return bottom, top
+
+
+def selftest(outdir, speech=None):
+    """Teste de ponta a ponta usado pelo GitHub Actions para validar o .exe."""
+    os.makedirs(outdir, exist_ok=True)
+    lines = []
+    rep = lambda status, msg: lines.append(f"{status}: {msg}")
+    stop = threading.Event()
+    nop = lambda *a: None
+    try:
+        import faster_whisper
+        import ctranslate2
+        import av
+        assets = os.path.join(os.path.dirname(faster_whisper.__file__), "assets")
+        rep("OK", f"bibliotecas: faster-whisper {faster_whisper.__version__}, ctranslate2 "
+                  f"{ctranslate2.__version__}, av {av.__version__}, assets {os.listdir(assets)}")
+        ff = get_ffmpeg()
+        ver = subprocess.run([ff, "-version"], capture_output=True, text=True,
+                             creationflags=NO_WINDOW).stdout.splitlines()[0]
+        rep("OK", f"ffmpeg: {ver}")
+
+        video = os.path.join(outdir, "video de teste.mp4")
+        audio = ["-i", speech] if speech else ["-f", "lavfi", "-i", "sine=frequency=440:duration=6"]
+        subprocess.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=640x360:rate=25:duration=60", *audio, "-shortest",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", video],
+                       check=True, creationflags=NO_WINDOW)
+        rep("OK", f"vídeo de teste criado ({probe_duration(video):.1f} s)")
+
+        cues = []
+        if speech:
+            model = load_model("tiny", nop)
+            cues, lang = transcribe(model, video, None, nop, stop, nop)
+            rep("OK" if cues else "FALHA", f"transcrição [{lang}]: " + " | ".join(c["orig"] for c in cues))
+            if cues:
+                try:
+                    texts = [_google(c["orig"], "pt") for c in cues]
+                    for c, t in zip(cues, texts):
+                        c["text"] = t
+                    rep("OK", "tradução para pt: " + " | ".join(texts))
+                except Exception as e:
+                    rep("AVISO", f"tradução indisponível nesta máquina: {e}")
+        if not cues:
+            cues = [{"start": 0.3, "end": 5.5, "text": "Teste de legenda: ação, informação, você", "orig": None}]
+
+        srt = os.path.join(outdir, "teste.srt")
+        write_srt(cues, srt)
+        t_mid = (cues[0]["start"] + cues[0]["end"]) / 2
+        out = os.path.join(outdir, "teste_legendado.mp4")
+        burn_subtitles(video, srt, out, "pt", 18, nop, stop)
+        bottom, top = _changed_pixels(video, out, t_mid)
+        rep("OK" if bottom > 400 and bottom > 3 * top else "FALHA",
+            f"legenda gravada no vídeo (pixels alterados: embaixo {bottom}, em cima {top})")
+
+        zh_srt = os.path.join(outdir, "teste_zh.srt")
+        write_srt([{"start": 0.3, "end": 5.5, "text": "铁路工程课程，欢迎大家", "orig": None}], zh_srt)
+        zh_out = os.path.join(outdir, "teste_zh_legendado.mp4")
+        burn_subtitles(video, zh_srt, zh_out, "zh-CN", 18, nop, stop)
+        bottom, top = _changed_pixels(video, zh_out, 2.0)
+        font_ok = os.path.exists(os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts", "msyh.ttc"))
+        rep("OK" if bottom > 200 and bottom > 3 * top else "FALHA",
+            f"legenda em chinês gravada (pixels alterados: embaixo {bottom}; fonte Microsoft YaHei "
+            f"{'presente' if font_ok else 'ausente'} nesta máquina)")
+
+        mkv = os.path.join(outdir, "teste_legendado.mkv")
+        mux_subtitles(video, srt, mkv, "pt", "Português", nop, stop)
+        with av.open(mkv) as c:
+            n_sub = len(c.streams.subtitles)
+        rep("OK" if n_sub == 1 else "FALHA", f"faixa de legenda no .mkv ({n_sub} faixa)")
+
+        back = parse_srt(srt)
+        rep("OK" if len(back) >= 1 else "FALHA", f"leitura de .srt ({len(back)} falas)")
+
+        wav = os.path.join(outdir, "trecho.wav")
+        extract_clip_wav(video, 0.5, 2.0, wav)
+        rep("OK" if os.path.getsize(wav) > 1000 else "FALHA", "recorte de áudio para o editor")
+    except Exception:
+        rep("FALHA", traceback.format_exc())
+    with open(os.path.join(outdir, "relatorio.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return 1 if any(l.startswith("FALHA") for l in lines) else 0
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        sys.exit(selftest(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None))
     if os.name == "nt":
         try:
             import ctypes

@@ -2,3 +2,6 @@
 __pycache__/
 *.srt
 *_legendado.*
+build/
+dist/
+*.spec
